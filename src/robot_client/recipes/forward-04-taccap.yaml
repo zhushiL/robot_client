@@ -1,0 +1,29 @@
+# Bench hardware from lerobot-xense's forward-04-taccap teleoperation recipe.
+robot:
+  type: bi_flexiv_rizon4_rt
+  left_robot_sn: Rizon4-063774
+  right_robot_sn: Rizon4R-062090
+  left_start_position_degree: [86.9, 68.22, 23.55, 109.63, -3.01, 89.52, 2.96]
+  right_start_position_degree: [83.07, 67.85, 24.64, 107.57, 6.39, 95.96, 15.24]
+  left_home_position_degree: [86.9, 68.22, 23.55, 109.63, -3.01, 89.52, 2.96]
+  right_home_position_degree: [83.07, 67.85, 24.64, 107.57, 6.39, 95.96, 15.24]
+  cameras:
+    head:
+      type: intelrealsense
+      serial_number_or_name: "344522070461"
+      fps: 30
+      width: 640
+      height: 480
+      warmup_s: 1
+      use_depth: false
+  use_force: false
+  log_level: INFO
+  gripper:
+    type: taccap_follower
+    auto_discover_cameras: true
+    enable_tactile: true
+    undistort_wrist: false
+    require_calibrated: true
+    init_open: true
+  left_use_gripper: true
+  right_use_gripper: true

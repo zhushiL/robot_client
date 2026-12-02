@@ -1,0 +1,65 @@
+# BiElite CS66 RT — diagonal-08 bench with TacCap grippers.
+robot:
+  type: bi_elite_cs66_rt
+  native_assembly: diagonal-08
+  left_tool_transform: [1.0, 0.0, 0.0, 0.00190,
+                        0.0, 1.0, 0.0, -0.04363,
+                        0.0, 0.0, 1.0, 0.21187,
+                        0.0, 0.0, 0.0, 1.0]
+  right_tool_transform: [1.0, 0.0, 0.0, 0.00190,
+                         0.0, 1.0, 0.0, -0.04363,
+                         0.0, 0.0, 1.0, 0.21187,
+                         0.0, 0.0, 0.0, 1.0]
+  left_robot_ip: "192.168.8.53"
+  right_robot_ip: "192.168.8.223"
+  left_local_ip: ""
+  right_local_ip: ""
+  left_start_position_rad: [-1.3963, -0.5236, 1.5708, -0.5236, 1.5708, -0.7854]
+  right_start_position_rad: [-1.7453, -2.618, -1.5708, -2.618, -1.5708, -0.7854]
+  left_home_position_rad: [-1.3963, -0.5236, 1.5708, -0.5236, 1.5708, -0.7854]
+  right_home_position_rad: [-1.7453, -2.618, -1.5708, -2.618, -1.5708, -0.7854]
+  left_mount_tilt_deg: 45.0
+  left_mount_zrot_deg: 90.0
+  left_mount_world_yaw_deg: 180.0
+  right_mount_tilt_deg: 45.0
+  right_mount_zrot_deg: 90.0
+  right_mount_world_yaw_deg: 0.0
+  left_world_rotation:
+    - [0.0, 1.0, 0.0]
+    - [-0.70710678, 0.0, 0.70710678]
+    - [0.70710678, 0.0, 0.70710678]
+  right_world_rotation:
+    - [0.0, -1.0, 0.0]
+    - [0.70710678, 0.0, -0.70710678]
+    - [0.70710678, 0.0, 0.70710678]
+  cameras:
+    head:
+      type: intelrealsense
+      serial_number_or_name: "346522074942"
+      fps: 30
+      width: 640
+      height: 480
+      warmup_s: 1
+      use_depth: false
+  control_mode: cartesian_servo
+  servoj_gain: 300
+  payload_mass: 0.7
+  payload_cog: [0.0, 0.0, 0.19]
+  gripper:
+    type: taccap_follower
+    auto_discover_cameras: true
+    enable_tactile: true
+    undistort_wrist: false
+    require_calibrated: true
+    init_open: true
+  left_use_gripper: true
+  right_use_gripper: true
+  joint_vel_limits_rad_s: [2.618, 2.618, 3.142, 4.014, 4.014, 4.014]
+  joint_vel_limit_margin: 0.8
+  log_manipulability: true
+  singularity_directional: true
+  singularity_w_high: 0.055
+  singularity_w_low: 0.05
+  singularity_min_scale: 0.0
+  max_lin_speed: 0.25
+  max_ang_speed: 1.0

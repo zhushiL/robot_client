@@ -1,0 +1,29 @@
+# Bench hardware from lerobot-xense's diagonal-02-taccap teleoperation recipe.
+robot:
+  type: bi_flexiv_rizon4_rt
+  left_robot_sn: Rizon4-063423
+  right_robot_sn: Rizon4-062855
+  left_start_position_degree: [16.18, -26.29, -3.84, 114.0, 10.66, 84.24, 27.56]
+  right_start_position_degree: [31.91, -26.72, -27.42, 122.58, -13.93, 89.42, -1.31]
+  left_home_position_degree: [16.18, -26.29, -3.84, 114.0, 10.66, 84.24, 27.56]
+  right_home_position_degree: [31.91, -26.72, -27.42, 122.58, -13.93, 89.42, -1.31]
+  cameras:
+    head:
+      type: intelrealsense
+      serial_number_or_name: "135522074323"
+      fps: 30
+      width: 640
+      height: 480
+      warmup_s: 1
+      use_depth: false
+  use_force: false
+  log_level: INFO
+  gripper:
+    type: taccap_follower
+    auto_discover_cameras: true
+    enable_tactile: true
+    undistort_wrist: false
+    require_calibrated: true
+    init_open: true
+  left_use_gripper: true
+  right_use_gripper: true
