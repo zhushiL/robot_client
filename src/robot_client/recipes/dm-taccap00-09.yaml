@@ -1,4 +1,4 @@
-# BiRebot B601 RT — dm-taccap00-09 bench with TacCap grippers.
+# BiRebot B601 RT — dm-taccap00-09 bench with TacCap grippers (synced with lerobot-xense).
 robot:
   type: bi_rebot_b601_rt
   id: bi_rebot_dm_taccap00_09
@@ -21,12 +21,12 @@ robot:
     cameras: {}
     control_mode: mit
     motor_configs:
-      - {kp: 60.0, kd: 5.0}
-      - {kp: 60.0, kd: 5.0}
-      - {kp: 80.0, kd: 5.0}
-      - {kp: 12.0, kd: 1.2}
-      - {kp: 12.0, kd: 1.2}
-      - {kp: 12.0, kd: 1.2}
+      - {kp: 120.0, kd: 5.0}
+      - {kp: 120.0, kd: 5.0}
+      - {kp: 120.0, kd: 5.0}
+      - {kp: 18.0, kd: 2.0}
+      - {kp: 18.0, kd: 2.0}
+      - {kp: 18.0, kd: 2.0}
       - {}
     interpolate_cartesian_targets: true
     coordinate_cartesian_speed: true
@@ -55,7 +55,7 @@ robot:
       close_speed_radps: 3.0
       status_timeout_ms: 350
       auto_discover_cameras: true
-      enable_tactile: false
+      enable_tactile: true
       undistort_wrist: false
       require_calibrated: true
       init_open: true
@@ -69,12 +69,12 @@ robot:
     cameras: {}
     control_mode: mit
     motor_configs:
-      - {kp: 60.0, kd: 5.0}
-      - {kp: 60.0, kd: 5.0}
-      - {kp: 80.0, kd: 5.0}
-      - {kp: 12.0, kd: 1.2}
-      - {kp: 12.0, kd: 1.2}
-      - {kp: 12.0, kd: 1.2}
+      - {kp: 120.0, kd: 5.0}
+      - {kp: 120.0, kd: 5.0}
+      - {kp: 120.0, kd: 5.0}
+      - {kp: 18.0, kd: 2.0}
+      - {kp: 18.0, kd: 2.0}
+      - {kp: 18.0, kd: 2.0}
       - {}
     interpolate_cartesian_targets: true
     coordinate_cartesian_speed: true
@@ -103,7 +103,7 @@ robot:
       close_speed_radps: 3.0
       status_timeout_ms: 350
       auto_discover_cameras: true
-      enable_tactile: false
+      enable_tactile: true
       undistort_wrist: false
       require_calibrated: true
       init_open: true
