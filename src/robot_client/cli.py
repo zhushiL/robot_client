@@ -111,6 +111,10 @@ def _build_parser():
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8006)
+    parser.add_argument(
+        "--send-bandwidth-mib", type=_positive_float, default=48.0,
+        help="Linux TCP send pacing in MiB/s (default: 48), to limit image transfer bursts.",
+    )
     parser.add_argument("--api-key", default=os.environ.get("POLICY_API_KEY"))
     parser.add_argument(
         "--robot-name", default=None,
@@ -171,7 +175,10 @@ def main(argv=None) -> int:
     try:
         recipe = resolve_recipe_path(args.recipe)
         platform, _ = inspect_recipe_yaml(recipe)
-        ws_client = PolicyWebsocketClient(args.host, args.port, args.api_key, recv_timeout=args.recv_timeout)
+        ws_client = PolicyWebsocketClient(
+            args.host, args.port, args.api_key, recv_timeout=args.recv_timeout,
+            send_bandwidth_mib=args.send_bandwidth_mib,
+        )
         caps = parse_and_validate_metadata(
             ws_client.metadata,
             layout=platform.layout,

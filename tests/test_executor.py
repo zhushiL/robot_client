@@ -148,7 +148,7 @@ def test_explicit_queue_threshold_remains_opt_in():
         assert ws.requests[1]["observation.images.left_wrist"][0, 0, 0] == 42
 
 
-def test_latency_beyond_trained_prefix_fails_instead_of_silently_retrying():
+def test_latency_spike_discards_reply_keeps_valid_queue_and_recovers():
     with execution(50) as (executor, ws, clock):
         gate = ws.gates[1] = Gate()
         assert executor.step(observation(0)).action_row[0] == 0
@@ -157,11 +157,21 @@ def test_latency_beyond_trained_prefix_fails_instead_of_silently_retrying():
         assert ws.requests[1]["rtc_prefix_length"] == 4
         gate.release.set()
         wait_for_idle(executor)
-        with pytest.raises(TimeoutError, match=r"consumed 5 control steps.*at most 4"):
-            executor.step(observation(6))
-        assert len(ws.requests) == 2
-        executor._worker.join(timeout=2)
-        assert not executor._worker.is_alive()
+        assert executor._fatal_error is None
+        assert executor._worker.is_alive()
+        # The late response's unconditioned suffix must never replace the old queue.
+        retry = ws.gates[2] = Gate()
+        assert take_steps(executor, clock, 6, 6) == [6]
+        retry.wait()
+        payload = ws.requests[2]
+        assert payload["observation.images.left_wrist"][0, 0, 0] == 6
+        assert payload["rtc_prefix_length"] == 4  # never exceed the trained budget
+        np.testing.assert_array_equal(payload["rtc_action_prefix"][:, 0], [6, 7, 8, 9])
+        retry.release.set()
+        wait_for_idle(executor)
+        # Recover with the fresh result, aligned after the action already executed.
+        assert executor._queue_start_step == 7
+        np.testing.assert_array_equal(executor._queue[:4, 0], [7, 8, 9, 204])
 
 
 def test_empty_queue_latency_failure_wakes_control_loop():

@@ -297,13 +297,16 @@ class RtcChunkExecutor(_ChunkExecutor):
             self._recent_delays.append(delay)
         supported_delay = min(self._caps.rtc_training_max_delay_steps, length - 1)
         if self._caps.prefix_conditioned and delay > supported_delay:
-            raise TimeoutError(
-                f"RTC inference consumed {delay} control steps; this checkpoint/chunk supports at most "
-                f"{supported_delay} ({supported_delay * self._period * 1000:.1f} ms at the configured rate). "
-                "Reduce end-to-end inference latency or use a checkpoint trained for a larger delay."
+            # This reply is unusable, but an unexpired old queue is still valid.
+            # Keep executing it and retry from the next fresh observation. Queue
+            # expiry and empty-queue freshness checks still bound recovery.
+            logger.warning(
+                "RTC reply discarded: inference consumed %d control steps, exceeding the supported "
+                "%d-step prefix; retrying from a fresh observation.", delay, supported_delay,
             )
+            return
         if job.sent_prefix is not None and delay > len(job.sent_prefix):
-            logger.warning("RTC reply discarded: executed %d steps beyond the %d-step prefix; "
+            logger.warning("RTC reply discarded: executed %d steps, exceeding the %d-step prefix; "
                            "retrying with an updated delay estimate.", delay, len(job.sent_prefix))
             return
         self._queue = chunk[delay:].copy()

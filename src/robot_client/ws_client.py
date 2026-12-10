@@ -1,10 +1,19 @@
 """Synchronous policy WebSocket transport."""
 
+import logging
+import math
+import socket
+import struct
+import sys
+
 from websockets.exceptions import WebSocketException
 from websockets.protocol import State
 from websockets.sync.client import connect
 
 from .msgpack_numpy import Packer, unpackb
+
+
+logger = logging.getLogger(__name__)
 
 
 class PolicyClientError(RuntimeError):
@@ -19,11 +28,37 @@ class PolicyConnectionError(PolicyClientError):
     pass
 
 
+def _pacing_rate_bytes(mib_per_s):
+    if mib_per_s is None:
+        return None
+    if not math.isfinite(mib_per_s) or not 1 <= mib_per_s * 1024**2 < 2**64:
+        raise ValueError("send_bandwidth_mib must be finite and encode a positive uint64 byte rate.")
+    return int(mib_per_s * 1024**2)
+
+
+def _configure_send_pacing(sock, rate_bytes):
+    if rate_bytes is None or getattr(sock, "family", None) not in (socket.AF_INET, socket.AF_INET6):
+        return
+    if sys.platform != "linux":
+        logger.warning("TCP send pacing is unavailable on %s; policy image traffic will be unpaced.", sys.platform)
+        return
+    # Linux UAPI asm-generic/socket.h: SO_MAX_PACING_RATE = 47 (bytes/s).
+    # Pace the existing TCP stream; do not compress, resize, fragment at the
+    # application layer, or change the policy server's MessagePack protocol.
+    option = getattr(socket, "SO_MAX_PACING_RATE", 47)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, option, struct.pack("=Q", rate_bytes))
+    except OSError as exc:
+        raise PolicyConnectionError(f"Could not configure TCP send pacing: {exc}") from exc
+    logger.info("Policy TCP send pacing: %.1f MiB/s.", rate_bytes / 1024**2)
+
+
 class PolicyWebsocketClient:
     def __init__(
         self, host="127.0.0.1", port=8006, api_key=None, *, recv_timeout=10.0,
-        max_size=64 * 1024 * 1024, ping_interval=20.0, ping_timeout=20.0,
+        max_size=64 * 1024 * 1024, ping_interval=20.0, ping_timeout=20.0, send_bandwidth_mib=48.0,
     ):
+        pacing_rate = _pacing_rate_bytes(send_bandwidth_mib)
         host = f"[{host}]" if ":" in host and not host.startswith("[") else host
         self._uri = f"ws://{host}:{port}"
         self._recv_timeout = recv_timeout
@@ -38,6 +73,7 @@ class PolicyWebsocketClient:
         except (WebSocketException, OSError, TimeoutError) as exc:
             raise PolicyConnectionError(f"Could not connect to {self._uri}: {exc}") from exc
         try:
+            _configure_send_pacing(self._ws.socket, pacing_rate)
             self.metadata = self._receive("metadata")
         except BaseException:
             self.close()
