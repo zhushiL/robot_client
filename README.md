@@ -7,7 +7,7 @@
   - **BiFlexiv Rizon4 RT**（`bi_flexiv_rizon4_rt`，layout：`flexiv`，默认平台，内置 `forward-04-taccap`、`diagonal-02-taccap`）
   - **BiRebot B601 RT**（`bi_rebot_b601_rt`，layout：`rebot`，内置 `dm-taccap00-09`）
   - **BiElite CS66 RT**（`bi_elite_cs66_rt`，layout：`elite`，内置 `diagonal-08-taccap`）
-- **默认实时推理**：默认 **30 Hz** 并开启 **RTC（Real-Time Chunking）**。服务端权重支持前缀条件化时自动发送已承诺动作前缀；不支持前缀时自动异步刷新无前缀 chunk；`use_length == 1` 或传 `--no-rtc` 时自动走同步执行。
+- **默认实时推理**：默认 **30 Hz** 并开启 **RTC（Real-Time Chunking）**。每轮推理完成后，在下一控制 tick 用最新图像和 state 再次推理，不等待当前 chunk 快执行完；同时最多一个在途请求。服务端权重支持前缀条件化时自动发送已承诺动作前缀；不支持前缀时自动异步刷新无前缀 chunk；`use_length == 1` 或传 `--no-rtc` 时自动走同步执行。
 
 ## 安装
 
@@ -105,7 +105,8 @@ robot-client --host <SERVER_IP> --port 8006 --recipe forward-04-taccap
   - 所有平台均支持 `--go-to-start` / `--no-go-to-start` 与自定义 `--recipe /path/to/bench.yaml`。
   - `bi_flexiv_rizon4_rt` 支持 `--left-robot-sn`、`--right-robot-sn`。
   - `bi_elite_cs66_rt` 支持 `--left-robot-ip`、`--right-robot-ip`。
-- **RTC 调参**：默认开启 `--rtc`（可用 `--no-rtc` 关闭），支持 `--control-hz`（默认 `30.0`）、`--rtc-trigger-remaining`、`--rtc-initial-delay-steps`（默认 `2`）、`--queue-wait-timeout`、`--recv-timeout`、`--stale-retry-timeout`。
+- **RTC 调参**：默认开启 `--rtc`（可用 `--no-rtc` 关闭），控制频率由 `--control-hz` 指定（默认 `30.0`）。不传 `--rtc-trigger-remaining` 时连续重规划；显式传入该参数才会启用“剩余动作数不超过阈值时请求”的节流模式，范围为 `[0, use_length)`。已有启动命令若带此参数，移除即可使用连续重规划。
+- **RTC 延迟**：`--rtc-initial-delay-steps` 默认采用 checkpoint 支持的最大前缀长度（不超过 `use_length - 1`），无前缀策略默认 `2`；随后根据实际已执行步数更新估计。实际延迟超过支持范围时明确报错；空队列推理超过观测新鲜度预算时也会报错，避免反复提交必然丢弃的请求。应检查端到端推理延迟，并使用支持相应延迟范围的 checkpoint。`--queue-wait-timeout`、`--recv-timeout`、`--stale-retry-timeout` 控制其他等待与重试超时。
 
 > **真机运动安全提示**：
 > - `bi_flexiv_rizon4_rt` 与 `bi_elite_cs66_rt` 在连接、复位及断开连接（含 `Ctrl-C` 或策略异常退出）时会驱动双臂回到初始/home 位姿。

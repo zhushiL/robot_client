@@ -147,10 +147,19 @@ class SyncChunkExecutor(_ChunkExecutor):
 class RtcChunkExecutor(_ChunkExecutor):
     def __init__(
         self, ws_client, caps, *, control_hz=30.0, task=None, clock: Callable[[], float] = time.monotonic,
-        queue_wait_timeout=10.0, trigger_remaining=None, initial_delay_steps=2,
+        queue_wait_timeout=10.0, trigger_remaining=None, initial_delay_steps=None,
     ):
         if caps.use_length < 2:
             raise ValueError("RTC requires a chunk of at least two actions.")
+        max_prefix = min(caps.rtc_training_max_delay_steps, caps.use_length - 1)
+        if initial_delay_steps is None:
+            initial_delay_steps = max_prefix if caps.prefix_conditioned else 2
+        if initial_delay_steps < 0:
+            raise ValueError("initial_delay_steps must be nonnegative.")
+        if caps.prefix_conditioned and initial_delay_steps > max_prefix:
+            raise ValueError(f"initial_delay_steps exceeds the supported RTC prefix length ({max_prefix}).")
+        if trigger_remaining is not None and not 0 <= trigger_remaining < caps.use_length:
+            raise ValueError("trigger_remaining must be within [0, use_length).")
         super().__init__(ws_client, caps, control_hz=control_hz, task=task, clock=clock)
         self._max_empty_queue_age_steps = min(max(4, caps.rtc_training_max_delay_steps), caps.use_length - 1)
         self._max_empty_queue_age_s = self._max_empty_queue_age_steps * self._period
@@ -198,10 +207,11 @@ class RtcChunkExecutor(_ChunkExecutor):
         remaining = len(self._queue) - index if self._queue is not None else 0
         delay = max(self._recent_delays, default=self._initial_delay_steps)
         trigger = self._trigger_remaining
-        if trigger is None:
-            trigger = min(max(1, 2 * delay), self._caps.use_length - 1)
+        # None means continuous replanning: after the worker completes, the
+        # next control tick supplies a NEW observation and starts inference.
+        # Queue depth only throttles requests when explicitly requested.
         if (self._resetting or self._pending_job is not None or self._active_job is not None
-                or (remaining > 0 and remaining > trigger)):
+                or (trigger is not None and remaining > trigger)):
             return
         payload = self._observation(raw_obs)
         prefix = prefix_expiries = None
@@ -215,6 +225,8 @@ class RtcChunkExecutor(_ChunkExecutor):
             self._episode_id, self._next_exec_step, now, None if remaining else now,
             payload, prefix, prefix_expiries,
         )
+        logger.debug("RTC request: observation_step=%d remaining=%d prefix=%d",
+                     self._next_exec_step, remaining, 0 if prefix is None else len(prefix))
         self._cond.notify_all()
 
     def step(self, raw_obs):
@@ -266,17 +278,41 @@ class RtcChunkExecutor(_ChunkExecutor):
             expiries[:len(job.sent_prefix_expires_at)] = job.sent_prefix_expires_at
         self._expire_queue(now)
         if delay >= length or now >= expiry or now >= np.min(expiries[delay:]):
+            logger.warning("RTC reply discarded: expired actions (executed_delay=%d, observation_age_ms=%.1f).",
+                           delay, (now - job.obs_time) * 1000)
             return
         if job.covered_until_time is not None and now - job.covered_until_time > self._max_empty_queue_age_s:
+            # With no action in flight, waiting longer cannot fix an inference
+            # latency that always exceeds the observation freshness budget.
+            if delay == 0 and job.covered_until_time == job.obs_time:
+                raise TimeoutError(
+                    f"RTC inference with an empty queue took {(now - job.obs_time) * 1000:.1f} ms; "
+                    f"the observation freshness limit is {self._max_empty_queue_age_s * 1000:.1f} ms. "
+                    "Reduce end-to-end inference latency or use a checkpoint/runtime with a larger delay budget."
+                )
+            logger.warning("RTC reply discarded: queue starved for %.1f ms (limit %.1f ms).",
+                           (now - job.covered_until_time) * 1000, self._max_empty_queue_age_s * 1000)
             return
         if delay > 0:
             self._recent_delays.append(delay)
+        supported_delay = min(self._caps.rtc_training_max_delay_steps, length - 1)
+        if self._caps.prefix_conditioned and delay > supported_delay:
+            raise TimeoutError(
+                f"RTC inference consumed {delay} control steps; this checkpoint/chunk supports at most "
+                f"{supported_delay} ({supported_delay * self._period * 1000:.1f} ms at the configured rate). "
+                "Reduce end-to-end inference latency or use a checkpoint trained for a larger delay."
+            )
         if job.sent_prefix is not None and delay > len(job.sent_prefix):
+            logger.warning("RTC reply discarded: executed %d steps beyond the %d-step prefix; "
+                           "retrying with an updated delay estimate.", delay, len(job.sent_prefix))
             return
         self._queue = chunk[delay:].copy()
         self._queue_row_expires_at = expiries[delay:].copy()
         self._queue_start_step = self._next_exec_step
         self._waiting_for_task = False
+        logger.debug("RTC reply accepted: executed_delay=%d prefix=%d remaining=%d observation_age_ms=%.1f",
+                     delay, 0 if job.sent_prefix is None else len(job.sent_prefix), len(self._queue),
+                     (now - job.obs_time) * 1000)
 
     def _work(self):
         while True:
@@ -319,6 +355,11 @@ class RtcChunkExecutor(_ChunkExecutor):
                         self._waiting_for_task = True
                     else:
                         self._merge(job, chunk, self._clock())
+                except Exception as exc:
+                    # Surface merge/delay failures to the control loop instead
+                    # of losing the worker and waiting forever for another chunk.
+                    self._fatal_error = exc
+                    return
                 finally:
                     self._cond.notify_all()
 

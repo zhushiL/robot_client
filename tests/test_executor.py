@@ -9,7 +9,7 @@ from e2e_harness import (
     Gate, ManualClock, MockPolicy, action_chunk, build_server_metadata, observation,
     start_call, wait_for_idle, wait_until,
 )
-from robot_client.cli import _cleanup, run_episode
+from robot_client.cli import _build_parser, _cleanup, run_episode
 from robot_client.executor import ExecutionResult, SyncChunkExecutor, create_executor
 from robot_client.platforms import (
     BI_FLEXIV_LAYOUT,
@@ -93,6 +93,112 @@ def assert_fresh_request(payload, obs_tick):
     assert payload["observation.images.right_wrist"][0, 0, 0] == obs_tick
     assert payload["observation.state"][0] == pytest.approx(0.45 + obs_tick * 0.0001)
     assert "rtc_action_prefix" not in payload and "rtc_prefix_length" not in payload
+
+
+@pytest.mark.parametrize("prefix_conditioned", [True, False])
+def test_default_replans_on_next_fresh_tick_and_aligns_reply(prefix_conditioned):
+    with execution(50, prefix_conditioned=prefix_conditioned) as (executor, ws, clock):
+        first_gate = ws.gates[1] = Gate()
+        next_gate = ws.gates[2] = Gate()
+        assert executor.step(observation(0)).action_row[0] == 0
+        wait_for_idle(executor)
+
+        # A nearly full queue must not postpone the next visual inference.
+        assert take_steps(executor, clock, 1, 1) == [1]
+        first_gate.wait()
+        payload = ws.requests[1]
+        assert payload["observation.images.left_wrist"][0, 0, 0] == 1
+        assert payload["observation.images.right_wrist"][0, 0, 0] == 1
+        assert payload["observation.state"][0] == pytest.approx(0.4501)
+        if prefix_conditioned:
+            assert payload["rtc_prefix_length"] == 4
+            np.testing.assert_array_equal(payload["rtc_action_prefix"][:, 0], [1, 2, 3, 4])
+        else:
+            assert "rtc_action_prefix" not in payload
+
+        # While inference is running, keep executing; never queue another job.
+        assert take_steps(executor, clock, 2, 4) == [2, 3, 4]
+        assert len(ws.requests) == 2 and executor._pending_job is None
+        first_gate.release.set()
+        wait_for_idle(executor)
+        assert executor._queue_start_step == 5
+        assert executor._queue[0, 0] == 104  # discard the four already-executed rows
+        assert len(ws.requests) == 2  # worker must not reuse its old observation
+
+        assert take_steps(executor, clock, 5, 5) == [104]
+        next_gate.wait()
+        fresh = ws.requests[2]
+        assert fresh["observation.images.left_wrist"][0, 0, 0] == 5
+        assert fresh["observation.images.right_wrist"][0, 0, 0] == 5
+        assert fresh["observation.state"][0] == pytest.approx(0.4505)
+        if prefix_conditioned:
+            np.testing.assert_array_equal(fresh["rtc_action_prefix"][:, 0], [104, 105, 106, 107])
+        next_gate.release.set()
+        wait_for_idle(executor)
+
+
+def test_explicit_queue_threshold_remains_opt_in():
+    with execution(50, trigger_remaining=8) as (executor, ws, clock):
+        gate = ws.gates[1] = Gate()
+        assert executor.step(observation(0)).action_row[0] == 0
+        assert take_steps(executor, clock, 1, 41) == list(range(1, 42))
+        assert len(ws.requests) == 1
+        assert take_steps(executor, clock, 42, 42) == [42]
+        gate.wait()
+        assert ws.requests[1]["observation.images.left_wrist"][0, 0, 0] == 42
+
+
+def test_latency_beyond_trained_prefix_fails_instead_of_silently_retrying():
+    with execution(50) as (executor, ws, clock):
+        gate = ws.gates[1] = Gate()
+        assert executor.step(observation(0)).action_row[0] == 0
+        assert take_steps(executor, clock, 1, 5) == [1, 2, 3, 4, 5]
+        gate.wait()
+        assert ws.requests[1]["rtc_prefix_length"] == 4
+        gate.release.set()
+        wait_for_idle(executor)
+        with pytest.raises(TimeoutError, match=r"consumed 5 control steps.*at most 4"):
+            executor.step(observation(6))
+        assert len(ws.requests) == 2
+        executor._worker.join(timeout=2)
+        assert not executor._worker.is_alive()
+
+
+def test_empty_queue_latency_failure_wakes_control_loop():
+    with execution(50) as (executor, ws, clock):
+        gate = ws.gates[0] = Gate()
+        pending = start_call(executor.step, observation(0))
+        gate.wait()
+        clock.advance(0.2)
+        gate.release.set()
+        with pytest.raises(TimeoutError, match=r"empty queue took 200.0 ms.*133.3 ms"):
+            pending.result(timeout=2)
+        assert executor._next_exec_step == 0 and len(ws.requests) == 1
+        executor._worker.join(timeout=2)
+        assert not executor._worker.is_alive()
+
+
+@pytest.mark.parametrize("options", [{"initial_delay_steps": 5}, {"trigger_remaining": 50}])
+def test_invalid_rtc_limits_rejected_before_worker_starts(options):
+    with pytest.raises(ValueError):
+        with execution(50, **options):
+            pytest.fail("invalid RTC limits were accepted")
+
+
+def test_short_chunk_bounds_automatic_prefix():
+    with execution(2) as (executor, ws, clock):
+        gate = ws.gates[1] = Gate()
+        assert executor.step(observation(0)).action_row[0] == 0
+        assert take_steps(executor, clock, 1, 1) == [1]
+        gate.wait()
+        assert ws.requests[1]["rtc_prefix_length"] == 1
+        gate.release.set()
+        wait_for_idle(executor)
+
+
+def test_cli_defaults_select_continuous_rtc_and_automatic_prefix():
+    args = _build_parser().parse_args([])
+    assert args.rtc and args.rtc_trigger_remaining is None and args.rtc_initial_delay_steps is None
 
 
 def test_mid_request_starvation_discards_late_reply_and_uses_fresh_observation():

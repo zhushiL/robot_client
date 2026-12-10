@@ -131,8 +131,16 @@ def _build_parser():
     parser.add_argument("--queue-wait-timeout", type=_positive_float, default=10.0)
     parser.add_argument("--recv-timeout", type=_positive_float, default=10.0)
     parser.add_argument("--stale-retry-timeout", type=_positive_float, default=10.0)
-    parser.add_argument("--rtc-trigger-remaining", type=_nonnegative_int, help="Override RTC refill threshold in rows.")
-    parser.add_argument("--rtc-initial-delay-steps", type=_nonnegative_int, default=2)
+    parser.add_argument(
+        "--rtc-trigger-remaining", type=_nonnegative_int,
+        help="Opt into queue-depth throttling: infer only with this many rows left. "
+             "By default, replan from the latest observation whenever inference is idle.",
+    )
+    parser.add_argument(
+        "--rtc-initial-delay-steps", type=_nonnegative_int, default=None,
+        help="Initial committed prefix length; defaults to the checkpoint's supported maximum "
+             "(bounded by the returned chunk), or 2 for an unconditioned policy.",
+    )
     return parser
 
 
