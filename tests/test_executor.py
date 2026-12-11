@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from e2e_harness import (
-    Gate, ManualClock, MockPolicy, action_chunk, build_server_metadata, observation,
+    Gate, ManualCapture, ManualClock, MockPolicy, action_chunk, build_server_metadata, observation,
     start_call, wait_for_idle, wait_until,
 )
 from robot_client.cli import _build_parser, _cleanup, run_episode
@@ -71,18 +71,18 @@ def execution(
     ws = FakeTransport(length, grippers=grippers)
     executor = create_executor(ws, caps, rtc_enabled=rtc, clock=clock, **options)
     try:
-        yield executor, ws, clock
+        yield executor, ws, clock, ManualCapture(caps, clock)
     finally:
         for gate in ws.gates.values():
             gate.release.set()
         executor.close()
 
 
-def take_steps(executor, clock, first, last):
+def take_steps(executor, clock, capture, first, last):
     actions = []
     for tick in range(first, last + 1):
         clock.advance(1 / 30)
-        result = executor.step(observation(tick))
+        result = executor.step(capture(observation(tick)))
         assert result.reason == "ok"
         actions.append(int(result.action_row[0]))
     return actions
@@ -97,14 +97,14 @@ def assert_fresh_request(payload, obs_tick):
 
 @pytest.mark.parametrize("prefix_conditioned", [True, False])
 def test_default_replans_on_next_fresh_tick_and_aligns_reply(prefix_conditioned):
-    with execution(50, prefix_conditioned=prefix_conditioned) as (executor, ws, clock):
+    with execution(50, prefix_conditioned=prefix_conditioned) as (executor, ws, clock, capture):
         first_gate = ws.gates[1] = Gate()
         next_gate = ws.gates[2] = Gate()
-        assert executor.step(observation(0)).action_row[0] == 0
+        assert executor.step(capture(observation(0))).action_row[0] == 0
         wait_for_idle(executor)
 
         # A nearly full queue must not postpone the next visual inference.
-        assert take_steps(executor, clock, 1, 1) == [1]
+        assert take_steps(executor, clock, capture, 1, 1) == [1]
         first_gate.wait()
         payload = ws.requests[1]
         assert payload["observation.images.left_wrist"][0, 0, 0] == 1
@@ -117,7 +117,7 @@ def test_default_replans_on_next_fresh_tick_and_aligns_reply(prefix_conditioned)
             assert "rtc_action_prefix" not in payload
 
         # While inference is running, keep executing; never queue another job.
-        assert take_steps(executor, clock, 2, 4) == [2, 3, 4]
+        assert take_steps(executor, clock, capture, 2, 4) == [2, 3, 4]
         assert len(ws.requests) == 2 and executor._pending_job is None
         first_gate.release.set()
         wait_for_idle(executor)
@@ -125,7 +125,7 @@ def test_default_replans_on_next_fresh_tick_and_aligns_reply(prefix_conditioned)
         assert executor._queue[0, 0] == 104  # discard the four already-executed rows
         assert len(ws.requests) == 2  # worker must not reuse its old observation
 
-        assert take_steps(executor, clock, 5, 5) == [104]
+        assert take_steps(executor, clock, capture, 5, 5) == [104]
         next_gate.wait()
         fresh = ws.requests[2]
         assert fresh["observation.images.left_wrist"][0, 0, 0] == 5
@@ -138,21 +138,21 @@ def test_default_replans_on_next_fresh_tick_and_aligns_reply(prefix_conditioned)
 
 
 def test_explicit_queue_threshold_remains_opt_in():
-    with execution(50, trigger_remaining=8) as (executor, ws, clock):
+    with execution(50, trigger_remaining=8) as (executor, ws, clock, capture):
         gate = ws.gates[1] = Gate()
-        assert executor.step(observation(0)).action_row[0] == 0
-        assert take_steps(executor, clock, 1, 41) == list(range(1, 42))
+        assert executor.step(capture(observation(0))).action_row[0] == 0
+        assert take_steps(executor, clock, capture, 1, 41) == list(range(1, 42))
         assert len(ws.requests) == 1
-        assert take_steps(executor, clock, 42, 42) == [42]
+        assert take_steps(executor, clock, capture, 42, 42) == [42]
         gate.wait()
         assert ws.requests[1]["observation.images.left_wrist"][0, 0, 0] == 42
 
 
 def test_latency_spike_discards_reply_keeps_valid_queue_and_recovers():
-    with execution(50) as (executor, ws, clock):
+    with execution(50) as (executor, ws, clock, capture):
         gate = ws.gates[1] = Gate()
-        assert executor.step(observation(0)).action_row[0] == 0
-        assert take_steps(executor, clock, 1, 5) == [1, 2, 3, 4, 5]
+        assert executor.step(capture(observation(0))).action_row[0] == 0
+        assert take_steps(executor, clock, capture, 1, 5) == [1, 2, 3, 4, 5]
         gate.wait()
         assert ws.requests[1]["rtc_prefix_length"] == 4
         gate.release.set()
@@ -161,7 +161,7 @@ def test_latency_spike_discards_reply_keeps_valid_queue_and_recovers():
         assert executor._worker.is_alive()
         # The late response's unconditioned suffix must never replace the old queue.
         retry = ws.gates[2] = Gate()
-        assert take_steps(executor, clock, 6, 6) == [6]
+        assert take_steps(executor, clock, capture, 6, 6) == [6]
         retry.wait()
         payload = ws.requests[2]
         assert payload["observation.images.left_wrist"][0, 0, 0] == 6
@@ -175,9 +175,9 @@ def test_latency_spike_discards_reply_keeps_valid_queue_and_recovers():
 
 
 def test_empty_queue_latency_failure_wakes_control_loop():
-    with execution(50) as (executor, ws, clock):
+    with execution(50) as (executor, ws, clock, capture):
         gate = ws.gates[0] = Gate()
-        pending = start_call(executor.step, observation(0))
+        pending = start_call(executor.step, capture(observation(0)))
         gate.wait()
         clock.advance(0.2)
         gate.release.set()
@@ -196,10 +196,10 @@ def test_invalid_rtc_limits_rejected_before_worker_starts(options):
 
 
 def test_short_chunk_bounds_automatic_prefix():
-    with execution(2) as (executor, ws, clock):
+    with execution(2) as (executor, ws, clock, capture):
         gate = ws.gates[1] = Gate()
-        assert executor.step(observation(0)).action_row[0] == 0
-        assert take_steps(executor, clock, 1, 1) == [1]
+        assert executor.step(capture(observation(0))).action_row[0] == 0
+        assert take_steps(executor, clock, capture, 1, 1) == [1]
         gate.wait()
         assert ws.requests[1]["rtc_prefix_length"] == 1
         gate.release.set()
@@ -212,42 +212,42 @@ def test_cli_defaults_select_continuous_rtc_and_automatic_prefix():
 
 
 def test_mid_request_starvation_discards_late_reply_and_uses_fresh_observation():
-    with execution(50, trigger_remaining=1) as (executor, ws, clock):
+    with execution(50, trigger_remaining=1) as (executor, ws, clock, capture):
         gate = ws.gates[1] = Gate()
-        first = executor.step(observation(0))
-        actions = [int(first.action_row[0]), *take_steps(executor, clock, 1, 49)]
+        first = executor.step(capture(observation(0)))
+        actions = [int(first.action_row[0]), *take_steps(executor, clock, capture, 1, 49)]
         assert actions == list(range(50))
         gate.wait()
         assert ws.requests[1]["rtc_prefix_length"] == 1
 
         clock.advance(30 / 30)
-        waiting = start_call(executor.step, observation(50))
+        waiting = start_call(executor.step, capture(observation(50)))
         wait_until(lambda: executor._control_step == 51)
         gate.release.set()
         stale = waiting.result(timeout=2)
         assert stale.reason == "stale_discarded" and stale.action_row is None
         assert executor._next_exec_step == 50
 
-        fresh = executor.step(observation(51))
+        fresh = executor.step(capture(observation(51)))
         assert fresh.action_row[0] == 200
         assert_fresh_request(ws.requests[2], 51)
 
 
 def test_queue_expiry_after_pause_without_inflight_request():
-    with execution(50) as (executor, ws, clock):
-        assert executor.step(observation(0)).action_row[0] == 0
+    with execution(50) as (executor, ws, clock, capture):
+        assert executor.step(capture(observation(0))).action_row[0] == 0
         wait_for_idle(executor)
         clock.advance(2.0)
-        assert executor.step(observation(17)).action_row[0] == 100
+        assert executor.step(capture(observation(17))).action_row[0] == 100
         assert_fresh_request(ws.requests[1], 17)
 
 
 @pytest.mark.parametrize("order", ["worker_returned_first", "control_checked_first", "early_merge_then_pause"])
 def test_unexecuted_prefix_rows_keep_source_expiry_in_every_order(order):
-    with execution(50, trigger_remaining=25, initial_delay_steps=4) as (executor, ws, clock):
+    with execution(50, trigger_remaining=25, initial_delay_steps=4) as (executor, ws, clock, capture):
         gate = ws.gates[1] = Gate()
-        assert executor.step(observation(0)).action_row[0] == 0
-        assert take_steps(executor, clock, 1, 25) == list(range(1, 26))
+        assert executor.step(capture(observation(0))).action_row[0] == 0
+        assert take_steps(executor, clock, capture, 1, 25) == list(range(1, 26))
         gate.wait()
         assert ws.requests[1]["rtc_prefix_length"] == 4
         np.testing.assert_array_equal(ws.requests[1]["rtc_action_prefix"][:, 0], [25, 26, 27, 28])
@@ -265,29 +265,29 @@ def test_unexecuted_prefix_rows_keep_source_expiry_in_every_order(order):
             gate.release.set()
             wait_for_idle(executor)
         elif order == "control_checked_first":
-            waiting = start_call(executor.step, observation(26))
+            waiting = start_call(executor.step, capture(observation(26)))
             wait_until(lambda: executor._queue is None)
             gate.release.set()
             result = waiting.result(timeout=2)
             assert result.reason == "stale_discarded" and result.action_row is None
         assert executor._next_exec_step == 26
-        fresh = executor.step(observation(66))
+        fresh = executor.step(capture(observation(66)))
         assert fresh.action_row[0] == 200
         assert_fresh_request(ws.requests[2], 66)
 
 
 def test_prefix_overflow_discards_and_adapts_delay():
-    with execution(12, trigger_remaining=8, initial_delay_steps=2) as (executor, ws, clock):
+    with execution(12, trigger_remaining=8, initial_delay_steps=2) as (executor, ws, clock, capture):
         for index in (1, 2):
             ws.gates[index] = Gate()
-        assert executor.step(observation(0)).action_row[0] == 0
-        assert take_steps(executor, clock, 1, 6) == list(range(1, 7))
+        assert executor.step(capture(observation(0))).action_row[0] == 0
+        assert take_steps(executor, clock, capture, 1, 6) == list(range(1, 7))
         ws.gates[1].wait()
         assert ws.requests[1]["rtc_prefix_length"] == 2
         ws.gates[1].release.set()
         wait_for_idle(executor)
         assert executor._queue_start_step == 0
-        assert take_steps(executor, clock, 7, 7) == [7]
+        assert take_steps(executor, clock, capture, 7, 7) == [7]
         ws.gates[2].wait()
         assert ws.requests[2]["rtc_prefix_length"] == 3
         np.testing.assert_array_equal(ws.requests[2]["rtc_action_prefix"][:, 0], [7, 8, 9])
@@ -298,15 +298,15 @@ def test_prefix_overflow_discards_and_adapts_delay():
 def test_zero_delay_omits_prefix_and_unconditioned_replies_replace_queue(prefix_conditioned):
     with execution(
         8, prefix_conditioned=prefix_conditioned, initial_delay_steps=0, trigger_remaining=4,
-    ) as (executor, ws, clock):
-        assert executor.step(observation(0)).action_row[0] == 0
-        assert take_steps(executor, clock, 1, 4) == [1, 2, 3, 4]
+    ) as (executor, ws, clock, capture):
+        assert executor.step(capture(observation(0))).action_row[0] == 0
+        assert take_steps(executor, clock, capture, 1, 4) == [1, 2, 3, 4]
         wait_for_idle(executor)
         assert_fresh_request(ws.requests[0], 0)
         assert_fresh_request(ws.requests[1], 4)
-        assert executor.step(observation(5)).action_row[0] == 101
+        assert executor.step(capture(observation(5))).action_row[0] == 101
         wait_for_idle(executor)
-        assert take_steps(executor, clock, 6, 8) == [102, 103, 104]
+        assert take_steps(executor, clock, capture, 6, 8) == [102, 103, 104]
         wait_for_idle(executor)
         assert len(ws.requests) >= 3
         if not prefix_conditioned:
@@ -314,12 +314,12 @@ def test_zero_delay_omits_prefix_and_unconditioned_replies_replace_queue(prefix_
 
 
 def test_prefix_and_dispatch_share_sanitized_gripper_values_across_refills():
-    with execution(8, trigger_remaining=6, grippers=(-0.08, 1.05)) as (executor, ws, clock):
-        assert executor.step(observation(0)).action_row[18:].tolist() == [0.0, 1.0]
+    with execution(8, trigger_remaining=6, grippers=(-0.08, 1.05)) as (executor, ws, clock, capture):
+        assert executor.step(capture(observation(0))).action_row[18:].tolist() == [0.0, 1.0]
         rows = []
         for tick in range(1, 10):
             clock.advance(1 / 30)
-            rows.append(executor.step(observation(tick)).action_row)
+            rows.append(executor.step(capture(observation(tick))).action_row)
             wait_for_idle(executor)
         for payload in ws.requests[1:]:
             tick = payload["observation.images.left_wrist"][0, 0, 0]
@@ -332,16 +332,16 @@ def test_prefix_and_dispatch_share_sanitized_gripper_values_across_refills():
 
 
 def test_reset_cancels_unpicked_pending_job():
-    with execution(8, trigger_remaining=7) as (executor, ws, clock):
-        assert executor.step(observation(0)).action_row[0] == 0
+    with execution(8, trigger_remaining=7) as (executor, ws, clock, capture):
+        assert executor.step(capture(observation(0))).action_row[0] == 0
         worker = executor._worker
         with executor._cond:
-            assert take_steps(executor, clock, 1, 1) == [1]
+            assert take_steps(executor, clock, capture, 1, 1) == [1]
             assert executor._pending_job is not None and executor._active_job is None
             executor.reset()
             assert executor._pending_job is None and executor._active_job is None
         assert len(ws.requests) == 1 and ws.resets == ["flexiv"]
-        assert executor.step(observation(2)).action_row[0] == 100
+        assert executor.step(capture(observation(2))).action_row[0] == 100
         assert executor._worker is worker
 
 
@@ -349,19 +349,20 @@ def test_reset_cancels_unpicked_pending_job():
     None, {"action": None, "status": "task_required"}, {"server_timing": {"infer_ms": 5}},
 ])
 def test_reset_discards_old_action_task_or_invalid_payload_and_reuses_worker(old_reply):
-    with execution(8, console=True) as (executor, ws, clock):
+    with execution(8, console=True) as (executor, ws, clock, capture):
         gate = ws.gates[0] = Gate()
         if old_reply is not None:
             ws.replies[0] = old_reply
         worker = executor._worker
-        old_step = start_call(executor.step, observation(0))
+        old_step = start_call(executor.step, capture(observation(0)))
         gate.wait()
         reset = start_call(executor.reset)
         wait_until(lambda: executor._resetting)
         assert old_step.result(timeout=2).reason == "stopped"
         gate.release.set()
         reset.result(timeout=2)
-        new_step = executor.step(observation(10))
+        capture.reset()
+        new_step = executor.step(capture(observation(10)))
         assert (new_step.reason, new_step.tick, new_step.action_row[0]) == ("ok", 0, 100)
         assert executor._worker is worker and worker.is_alive()
         assert not executor._waiting_for_task
@@ -372,10 +373,10 @@ def test_reset_discards_old_action_task_or_invalid_payload_and_reuses_worker(old
     PolicyProtocolError("text error"), PolicyConnectionError("peer closed"), ValueError("unexpected infer error"),
 ])
 def test_transport_failure_clears_active_job_and_wakes_step_and_reset(error):
-    with execution(8) as (executor, ws, clock):
+    with execution(8) as (executor, ws, clock, capture):
         gate = ws.gates[0] = Gate()
         ws.replies[0] = error
-        step = start_call(executor.step, observation())
+        step = start_call(executor.step, capture(observation()))
         gate.wait()
         gate.release.set()
         with pytest.raises(type(error)) as raised:
@@ -389,19 +390,19 @@ def test_transport_failure_clears_active_job_and_wakes_step_and_reset(error):
 
 @pytest.mark.parametrize("rtc", [False, True])
 def test_peer_close_blocks_cached_rows(rtc):
-    with execution(8, rtc=rtc) as (executor, ws, clock):
-        assert executor.step(observation()).action_row[0] == 0
+    with execution(8, rtc=rtc) as (executor, ws, clock, capture):
+        assert executor.step(capture(observation())).action_row[0] == 0
         ws.open = False
         with pytest.raises(PolicyConnectionError, match="1001"):
-            executor.step(observation(1))
+            executor.step(capture(observation(1)))
         assert executor._next_exec_step == 1 and len(ws.requests) == 1
 
 
 def test_single_step_routes_to_sync_and_accepts_positive_latency():
-    with execution(1, rtc=True) as (executor, ws, clock):
+    with execution(1, rtc=True) as (executor, ws, clock, capture):
         assert isinstance(executor, SyncChunkExecutor)
         gate = ws.gates[0] = Gate()
-        step = start_call(executor.step, observation())
+        step = start_call(executor.step, capture(observation()))
         gate.wait()
         clock.advance(1.0)
         gate.release.set()
@@ -411,7 +412,7 @@ def test_single_step_routes_to_sync_and_accepts_positive_latency():
 
 @pytest.mark.parametrize("length,rtc", [(8, False), (1, True)])
 def test_stop_during_blocking_sync_inference_dispatches_zero_actions(length, rtc):
-    with execution(length, rtc=rtc) as (executor, ws, clock):
+    with execution(length, rtc=rtc) as (executor, ws, clock, capture):
         env = DryRunRobotEnv(BI_FLEXIV_LAYOUT)
         stop = threading.Event()
         gate = ws.gates[0] = Gate()
@@ -419,6 +420,7 @@ def test_stop_during_blocking_sync_inference_dispatches_zero_actions(length, rtc
         episode = start_call(
             lambda: run_episode(
                 env, executor, BI_FLEXIV_LAYOUT, control_hz=30, max_steps=1, stop_event=stop, clock=clock,
+                observations=SimpleNamespace(latest=lambda: capture(env.get_observation()), check_health=lambda: None),
             ),
         )
         gate.wait()
@@ -439,6 +441,7 @@ def test_run_episode_checks_stop_even_if_step_returns_action():
 
     assert run_episode(
         env, SimpleNamespace(step=step), BI_FLEXIV_LAYOUT, control_hz=30, max_steps=1, stop_event=stop,
+        observations=SimpleNamespace(latest=env.get_observation, check_health=lambda: None),
     ) == 0
     assert not env.sent_actions
 
@@ -456,6 +459,7 @@ def test_consecutive_stale_discards_timeout_with_latency():
         run_episode(
             env, SimpleNamespace(step=step), BI_FLEXIV_LAYOUT, control_hz=30, max_steps=1, stop_event=stop,
             clock=clock, stale_retry_timeout_s=1.0,
+            observations=SimpleNamespace(latest=env.get_observation, check_health=lambda: None),
         )
     assert not env.sent_actions
 

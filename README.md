@@ -8,6 +8,7 @@
   - **BiRebot B601 RT**（`bi_rebot_b601_rt`，layout：`rebot`，内置 `dm-taccap00-09`）
   - **BiElite CS66 RT**（`bi_elite_cs66_rt`，layout：`elite`，内置 `diagonal-08-taccap`）
 - **默认实时推理**：默认 **30 Hz** 并开启 **RTC（Real-Time Chunking）**。每轮推理完成后，在下一控制 tick 用最新图像和 state 再次推理，不等待当前 chunk 快执行完；同时最多一个在途请求。服务端权重支持前缀条件化时自动发送已承诺动作前缀；不支持前缀时自动异步刷新无前缀 chunk；`use_length == 1` 或传 `--no-rtc` 时自动走同步执行。
+- **采集与推理解耦**：独立线程按 **30 Hz** 采集并维护历史，推理读取最新完整快照；等待模型返回或动作队列为空时，采集仍继续。重复控制 tick 不会针对同一份快照重复发起推理。
 
 ## 安装
 
@@ -106,6 +107,7 @@ robot-client --host <SERVER_IP> --port 8006 --recipe forward-04-taccap
   - `bi_flexiv_rizon4_rt` 支持 `--left-robot-sn`、`--right-robot-sn`。
   - `bi_elite_cs66_rt` 支持 `--left-robot-ip`、`--right-robot-ip`。
 - **RTC 调参**：默认开启 `--rtc`（可用 `--no-rtc` 关闭），控制频率由 `--control-hz` 指定（默认 `30.0`）。不传 `--rtc-trigger-remaining` 时连续重规划；显式传入该参数才会启用“剩余动作数不超过阈值时请求”的节流模式，范围为 `[0, use_length)`。已有启动命令若带此参数，移除即可使用连续重规划。
+- **采集新鲜度**：`--observation-max-age` 默认 `0.1` 秒，检查采集线程最新快照的年龄；采集异常或最新快照过期时，主循环停止下发后续动作并退出。此阈值不是推理耗时上限；推理期间只要采集继续更新，最新快照仍可保持新鲜。RTC 请求自身的有效期另外从该请求使用的快照采集时间计算。
 - **策略图像传输**：Linux 下默认设置策略 TCP socket 的发送节奏上限为 **48 MiB/s**（`--send-bandwidth-mib`），减少整帧原始图像突发发送对实时通信的影响。保留“推理完成后的下一控制 tick 使用最新观测”的连续 RTC，不增加固定推理间隔，也不改变图像、服务端协议或机械臂底层参数。非 Linux 系统会提示不支持 TCP pacing。降低该值会增加传输延迟，仍须满足 checkpoint 的 RTC 延迟预算。
 - **RTC 延迟**：`--rtc-initial-delay-steps` 默认采用 checkpoint 支持的最大前缀长度（不超过 `use_length - 1`），无前缀策略默认 `2`；随后根据实际已执行步数更新估计。单次返回延迟超过支持范围时丢弃该结果，继续执行仍有效的旧队列，并用下一控制 tick 的新观测重试；不会执行未被前缀覆盖的迟到动作，也不会延长旧队列有效期。空队列推理超过观测新鲜度预算时也会报错，避免反复提交必然丢弃的请求。应检查端到端推理延迟，并使用支持相应延迟范围的 checkpoint。`--queue-wait-timeout`、`--recv-timeout`、`--stale-retry-timeout` 控制其他等待与重试超时。
 
@@ -126,7 +128,17 @@ robot-client --host <SERVER_IP> --port 8006 --recipe forward-04-taccap
 
 - **TCP 语义**：每臂 9 维为绝对位置 `x/y/z` + 旋转矩阵前两列 `r1–r6`（下发前自动校验有限值与 6D 旋转非退化）。
 - **夹爪语义**：TacCap 归一化位置（`0` 闭合，`1` 张开），下发前裁剪到 `[0, 1]` 并在后续 RTC 前缀中复用同一份动作。
-- **头部相机**：完整 VLA 模式自动按服务端 `history_memory` / `history_stride` 在控制 tick 上组装 `head` → `observation.images.head` 历史帧。
+- **头部相机**：完整 VLA 模式自动按服务端 `history_memory` / `history_stride`，从独立的 30 Hz 采集历史组装 `head` → `observation.images.head`。
+
+### 采集、历史与推理快照
+
+每个 episode 在机器人复位完成后启动一个采集线程，由它独占调用 `get_observation()`。一次读取返回的 state、腕部图像、当前头部图像会被复制为只读快照；历史末帧就是该快照中的当前头部图像。推理取走整份快照引用，后续采集不会改写它。这里保证的是同一次 `get_observation()` 返回结果的一致性，不提供相机与机械臂的硬件同步。
+
+VLA 头部历史队列容量为 `history_memory * history_stride + 1`。例如 `history_memory=3`、`history_stride=30` 时，最多保留 **91 帧**，每次请求发送相对当前观测约 **[-3, -2, -1, 0] 秒**的 **4 帧**。根据单调采集时间戳选择最接近目标时刻的已有帧，启动时不足的历史用最早帧补齐。采集耗时超过周期时跳过错过的时隙，不突发补采；因此 30 Hz 是目标频率，实际仍取决于设备读取耗时和线程调度。
+
+发布和读取快照只在短锁内交换引用；图像复制在采集侧锁外完成，历史图像堆叠、编码与网络请求在推理侧完成。采集次数不会计入 RTC 的已执行动作步数，RTC delay 仍受服务端 checkpoint 声明约束。采集固定采用 30 Hz 时间基准，`--control-hz` 不会改变它；训练 FPS 应与采集频率匹配。
+
+每轮结束先停止并等待采集线程，再进入下一轮复位或断开设备；下一轮重新建立空历史队列。客户端内部接口直接使用 `ObservationSnapshot`，已移除旧的控制循环历史缓冲接口。
 
 ### 扩展新的机器人平台
 

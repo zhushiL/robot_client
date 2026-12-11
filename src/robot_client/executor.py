@@ -9,7 +9,8 @@ from typing import Callable
 
 import numpy as np
 
-from .protocol import HeadHistoryBuffer, build_policy_observation, validate_and_sanitize_action_chunk
+from .observations import ObservationSnapshot
+from .protocol import build_policy_observation, validate_and_sanitize_action_chunk
 from .ws_client import PolicyConnectionError, PolicyProtocolError
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,7 @@ class _InferJob:
     obs_exec_step: int
     obs_time: float
     covered_until_time: float | None
-    payload: dict
+    observation: ObservationSnapshot
     sent_prefix: np.ndarray | None
     sent_prefix_expires_at: np.ndarray | None
 
@@ -41,28 +42,19 @@ class _ChunkExecutor:
         self._period = 1.0 / control_hz
         self._task = task
         self._clock = clock
-        self._history = (
-            HeadHistoryBuffer(caps.history_memory, caps.history_stride) if caps.policy_name == "vla" else None
-        )
         self._control_step = 0
         self._next_exec_step = 0
         self._last_infer_ms = None
+        self._last_request_sequence = None
 
-    def _capture_tick(self, raw_obs):
-        self._control_step += 1
-        if self._history is not None:
-            head_key = self._caps.layout.head_raw_key
-            self._history.append(raw_obs[head_key])
-
-    def _observation(self, raw_obs):
-        return build_policy_observation(raw_obs, self._caps, head_history=self._history, task=self._task)
+    def _observation(self, snapshot):
+        return build_policy_observation(snapshot, self._caps, task=self._task)
 
     def _reset_episode(self):
         self._control_step = 0
         self._next_exec_step = 0
         self._last_infer_ms = None
-        if self._history is not None:
-            self._history.clear()
+        self._last_request_sequence = None
 
     def _check_connection(self):
         if not self._ws.is_open():
@@ -99,16 +91,19 @@ class SyncChunkExecutor(_ChunkExecutor):
         self._queue = deque()
         self._queue_expires_at = 0.0
 
-    def step(self, raw_obs):
+    def step(self, snapshot: ObservationSnapshot):
         with self._io_lock:
             if self._stopped.is_set():
                 return ExecutionResult(None, self._control_step, "stopped")
             self._check_connection()
-            self._capture_tick(raw_obs)
+            self._control_step += 1
             if self._queue and self._clock() >= self._queue_expires_at:
                 self._queue.clear()
             if not self._queue:
-                payload = self._observation(raw_obs)
+                if snapshot.sequence == self._last_request_sequence:
+                    return ExecutionResult(None, self._control_step, "stale_discarded", self._last_infer_ms)
+                self._last_request_sequence = snapshot.sequence
+                payload = self._observation(snapshot)
                 started = self._clock()
                 response = self._ws.infer(payload)
                 if self._stopped.is_set():
@@ -120,7 +115,7 @@ class SyncChunkExecutor(_ChunkExecutor):
                 if self._caps.use_length == 1:
                     self._check_connection()
                     return self._dispatch_row(chunk[0])
-                self._queue_expires_at = started + self._caps.use_length * self._period
+                self._queue_expires_at = snapshot.captured_at + self._caps.use_length * self._period
                 if self._clock() >= self._queue_expires_at:
                     return ExecutionResult(None, self._control_step, "stale_discarded", self._last_infer_ms)
                 self._queue.extend(chunk)
@@ -202,7 +197,7 @@ class RtcChunkExecutor(_ChunkExecutor):
             self._cond.notify_all()
             raise
 
-    def _submit(self, raw_obs, now):
+    def _submit(self, snapshot):
         index = self._next_exec_step - self._queue_start_step
         remaining = len(self._queue) - index if self._queue is not None else 0
         delay = max(self._recent_delays, default=self._initial_delay_steps)
@@ -211,35 +206,35 @@ class RtcChunkExecutor(_ChunkExecutor):
         # next control tick supplies a NEW observation and starts inference.
         # Queue depth only throttles requests when explicitly requested.
         if (self._resetting or self._pending_job is not None or self._active_job is not None
-                or (trigger is not None and remaining > trigger)):
+                or (trigger is not None and remaining > trigger)
+                or snapshot.sequence == self._last_request_sequence):
             return
-        payload = self._observation(raw_obs)
         prefix = prefix_expiries = None
         if self._caps.prefix_conditioned and remaining:
             length = min(delay, remaining, self._caps.rtc_training_max_delay_steps, self._caps.use_length - 1)
             if length > 0:
                 prefix = self._queue[index:index + length].copy()
                 prefix_expiries = self._queue_row_expires_at[index:index + length].copy()
-                payload.update(rtc_action_prefix=prefix, rtc_prefix_length=length)
         self._pending_job = _InferJob(
-            self._episode_id, self._next_exec_step, now, None if remaining else now,
-            payload, prefix, prefix_expiries,
+            self._episode_id, self._next_exec_step, snapshot.captured_at, None if remaining else snapshot.captured_at,
+            snapshot, prefix, prefix_expiries,
         )
+        self._last_request_sequence = snapshot.sequence
         logger.debug("RTC request: observation_step=%d remaining=%d prefix=%d",
                      self._next_exec_step, remaining, 0 if prefix is None else len(prefix))
         self._cond.notify_all()
 
-    def step(self, raw_obs):
+    def step(self, snapshot: ObservationSnapshot):
         with self._cond:
             if self._fatal_error is not None:
                 raise self._fatal_error
             if self._stopped or self._closed or self._resetting:
                 return ExecutionResult(None, self._control_step, "stopped")
             self._check_running_connection()
-            self._capture_tick(raw_obs)
+            self._control_step += 1
             now = self._clock()
             self._expire_queue(now)
-            self._submit(raw_obs, now)
+            self._submit(snapshot)
             episode = self._episode_id
             deadline = now + self._queue_wait_timeout
             while True:
@@ -328,7 +323,12 @@ class RtcChunkExecutor(_ChunkExecutor):
 
             started = self._clock()
             try:
-                response = self._ws.infer(job.payload)
+                # Only small immutable references crossed the control-loop lock.
+                # History stacking, encoding and network I/O run entirely here.
+                payload = self._observation(job.observation)
+                if job.sent_prefix is not None:
+                    payload.update(rtc_action_prefix=job.sent_prefix, rtc_prefix_length=len(job.sent_prefix))
+                response = self._ws.infer(payload)
             except Exception as exc:
                 with self._cond:
                     self._active_job = None

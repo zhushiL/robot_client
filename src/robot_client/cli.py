@@ -9,6 +9,7 @@ import threading
 import time
 
 from .executor import create_executor
+from .observations import ObservationCollector
 from .platforms import get_platform, list_platforms
 from .protocol import RobotLayout, action_vector_to_robot_dict, parse_and_validate_metadata
 from .recipe import DEFAULT_RECIPE, inspect_recipe_yaml, list_packaged_recipes, load_robot_config, resolve_recipe_path
@@ -18,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 def run_episode(
-    env, executor, layout: RobotLayout, *, control_hz, max_steps, stop_event, clock=time.monotonic,
+    env, executor, layout: RobotLayout, *, observations, control_hz, max_steps, stop_event, clock=time.monotonic,
     stale_retry_timeout_s=10.0,
 ) -> int:
     dispatched = 0
@@ -28,9 +29,13 @@ def run_episode(
     period = 1.0 / control_hz
     while not stop_event.is_set() and (max_steps is None or dispatched < max_steps):
         started = clock()
-        result = executor.step(env.get_observation())
+        result = executor.step(observations.latest())
         if stop_event.is_set() or result.reason == "stopped":
+            # Capture failures must not look like a successful user-requested stop.
+            if not stop_event.is_set():
+                observations.check_health()
             break
+        observations.check_health()
         if result.reason == "stale_discarded":
             now = clock()
             if stale_retry_since is None:
@@ -60,9 +65,13 @@ def run_episode(
     return dispatched
 
 
-def _cleanup(executor, ws_client, env):
+def _cleanup(executor, ws_client, env, observations=None):
     errors = []
-    for name, resource in (("executor", executor), ("WebSocket", ws_client), ("robot environment", env)):
+    for name, resource in (("observation capture", observations), ("executor", executor),
+                           ("WebSocket", ws_client), ("robot environment", env)):
+        if name == "robot environment" and observations is not None and observations.is_running:
+            logger.error("Cannot disconnect the device while its observation read is still running.")
+            continue
         if resource is not None:
             try:
                 resource.close()
@@ -122,6 +131,8 @@ def _build_parser():
     )
     parser.add_argument("--rtc", action=argparse.BooleanOptionalAction, default=True, help="Use RTC (default: enabled).")
     parser.add_argument("--control-hz", type=_positive_float, default=30.0)
+    parser.add_argument("--observation-max-age", type=_positive_float, default=0.1,
+                        help="Maximum age in seconds of the latest 30 Hz capture (default: 0.1).")
     parser.add_argument("--dry-run", action="store_true", help="Use synthetic observations and record actions in memory.")
     parser.add_argument("--num-episodes", type=_nonnegative_int, default=1)
     parser.add_argument("--max-steps", type=_nonnegative_int, help="Limit dispatched actions per episode.")
@@ -163,7 +174,7 @@ def main(argv=None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     stop_event = threading.Event()
-    ws_client = executor = env = None
+    ws_client = executor = env = observations = None
 
     def stop(_signal, _frame):
         stop_event.set()
@@ -233,10 +244,19 @@ def main(argv=None) -> int:
             if stop_event.is_set():
                 break
             env.reset(stop_event=stop_event)
-            count = run_episode(
-                env, executor, caps.layout, control_hz=args.control_hz, max_steps=args.max_steps,
-                stop_event=stop_event, stale_retry_timeout_s=args.stale_retry_timeout,
-            )
+            observations = ObservationCollector(
+                env, caps, max_age_s=args.observation_max_age,
+                stop_event=stop_event, on_error=executor.request_stop,
+            ).start()
+            try:
+                count = run_episode(
+                    env, executor, caps.layout, observations=observations,
+                    control_hz=args.control_hz, max_steps=args.max_steps,
+                    stop_event=stop_event, stale_retry_timeout_s=args.stale_retry_timeout,
+                )
+            finally:
+                observations.close()
+            observations = None
             logger.info("Episode %d dispatched %d actions.", episode + 1, count)
     except Exception as exc:
         if not (isinstance(exc, InterruptedError) and stop_event.is_set()):
@@ -244,7 +264,7 @@ def main(argv=None) -> int:
             status = 1
     finally:
         try:
-            if _cleanup(executor, ws_client, env):
+            if _cleanup(executor, ws_client, env, observations):
                 status = 1
         finally:
             signal.signal(signal.SIGINT, previous_handler)

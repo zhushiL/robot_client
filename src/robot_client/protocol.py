@@ -1,9 +1,12 @@
 """Platform-agnostic policy handshake, layout validation, and wire conversion."""
 
-from collections import deque
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .observations import ObservationSnapshot
 
 
 @dataclass(frozen=True)
@@ -168,34 +171,8 @@ def validate_rgb_image(img, name: str) -> np.ndarray:
     return img
 
 
-class HeadHistoryBuffer:
-    def __init__(self, history_memory: int, history_stride: int):
-        self._memory = history_memory
-        self._stride = history_stride
-        self._frames = deque(maxlen=history_memory * history_stride + 1)
-
-    def append(self, image) -> None:
-        frame = validate_rgb_image(image, "head")
-        if self._frames and self._frames[-1].shape != frame.shape:
-            raise ValueError("Head image dimensions changed during the episode.")
-        self._frames.append(frame.copy())
-
-    def snapshot(self) -> np.ndarray:
-        if not self._frames:
-            raise ValueError("No head frame has been captured.")
-        if self._memory == 0:
-            return self._frames[-1].copy()
-        last = len(self._frames) - 1
-        return np.stack([
-            self._frames[max(0, last - offset * self._stride)]
-            for offset in range(self._memory, -1, -1)
-        ])
-
-    def clear(self) -> None:
-        self._frames.clear()
-
-
-def build_policy_observation(raw_obs, caps: ServerCapabilities, *, head_history=None, task=None) -> dict:
+def build_policy_observation(snapshot: "ObservationSnapshot", caps: ServerCapabilities, *, task=None) -> dict:
+    raw_obs = snapshot.observation
     layout = caps.layout
     with np.errstate(over="ignore", invalid="ignore"):
         state = np.asarray([raw_obs[key] for key in layout.state_action_keys], dtype=np.float32)
@@ -203,12 +180,13 @@ def build_policy_observation(raw_obs, caps: ServerCapabilities, *, head_history=
         raise ValueError(f"Expected one finite state value per {layout.name} field.")
     payload = {"observation.state": state}
     for raw_key, wire_key in layout.image_keys:
-        payload[wire_key] = validate_rgb_image(raw_obs[raw_key], raw_key).copy()
+        payload[wire_key] = validate_rgb_image(raw_obs[raw_key], raw_key)
     if caps.policy_name == "vla":
-        if head_history is None or layout.head_camera is None:
+        if len(snapshot.head_frames) != caps.history_memory + 1 or layout.head_camera is None:
             raise ValueError("VLA observations require head history.")
         _, head_wire_key = layout.head_camera
-        payload[head_wire_key] = head_history.snapshot()
+        payload[head_wire_key] = (np.stack(snapshot.head_frames) if caps.history_memory
+                                  else snapshot.head_frames[0])
         if caps.task_source != "server":
             payload["task"] = task
     return payload

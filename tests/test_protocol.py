@@ -4,6 +4,7 @@ import pytest
 from e2e_harness import MockPolicy, RunningPolicy, action_chunk, build_server_metadata, observation
 
 from robot_client import cli, msgpack_numpy
+from robot_client.observations import ObservationBuffer
 from robot_client.platforms import (
     BI_ELITE_LAYOUT,
     BI_FLEXIV_LAYOUT,
@@ -13,7 +14,6 @@ from robot_client.platforms import (
     register_platform,
 )
 from robot_client.protocol import (
-    HeadHistoryBuffer,
     RobotLayout,
     action_vector_to_robot_dict,
     build_policy_observation,
@@ -26,7 +26,7 @@ from robot_client.ws_client import PolicyProtocolError
 def test_observation_and_action_native_layout_flexiv():
     caps = parse_and_validate_metadata(build_server_metadata(MockPolicy()), layout=BI_FLEXIV_LAYOUT)
     raw = observation(3, layout=BI_FLEXIV_LAYOUT)
-    payload = build_policy_observation(raw, caps)
+    payload = build_policy_observation(ObservationBuffer(caps).append(raw, 0.0), caps)
     state = payload["observation.state"]
     assert state.dtype == np.float32
     assert state[0] == pytest.approx(0.4503)
@@ -66,7 +66,7 @@ def test_elite_and_rebot_layouts_have_canonical_gripper_and_camera_keys():
         assert caps.layout is layout
         assert layout.head_camera == ("head", "observation.images.head")
         raw = observation(2, layout=layout)
-        payload = build_policy_observation(raw, caps)
+        payload = build_policy_observation(ObservationBuffer(caps).append(raw, 0.0), caps)
         state = payload["observation.state"]
         assert state[9] == pytest.approx(0.27) and state[19] == pytest.approx(0.81)
         assert state[13:19].tolist() == [0.0, 0.0, -1.0, 0.0, 1.0, 0.0]
@@ -197,30 +197,32 @@ def test_vla_history_stride_and_task_gate(source):
         with pytest.raises(ValueError, match="--task"):
             parse_and_validate_metadata(metadata, layout=BI_FLEXIV_LAYOUT, task="  ")
     caps = parse_and_validate_metadata(metadata, layout=BI_FLEXIV_LAYOUT, task="pick")
-    history = HeadHistoryBuffer(caps.history_memory, caps.history_stride)
+    history = ObservationBuffer(caps)
     for tick in range(10):
         raw = observation(tick)
-        history.append(raw["head"])
+        snapshot = history.append(raw, tick / 30)
         raw["head"][:] = 255
-        payload = build_policy_observation(raw, caps, head_history=history, task="pick")
+        payload = build_policy_observation(snapshot, caps, task="pick")
         clip = payload["observation.images.head"]
         assert clip.dtype == np.uint8 and clip.flags.c_contiguous and clip.shape == (4, 8, 10, 3)
         assert list(clip[:, 0, 0, 0]) == [max(0, tick - offset) for offset in (6, 4, 2, 0)]
         assert (payload.get("task") == "pick") if source == "client" else ("task" not in payload)
-    history.clear()
-    with pytest.raises(ValueError, match="No head"):
-        history.snapshot()
 
 
 def test_zero_history_and_rgb_validation():
-    history = HeadHistoryBuffer(0, 0)
-    frame = observation()["head"]
-    history.append(frame)
-    np.testing.assert_array_equal(history.snapshot(), frame)
+    metadata = build_server_metadata(MockPolicy(policy_name="vla"))
+    metadata.update(history_memory=0, history_stride=0)
+    caps = parse_and_validate_metadata(metadata, layout=BI_FLEXIV_LAYOUT, task="pick")
+    history = ObservationBuffer(caps)
+    raw = observation()
+    snapshot = history.append(raw, 0.0)
+    np.testing.assert_array_equal(snapshot.head_frames[0], raw["head"])
+    raw["head"] = raw["head"][:, ::2, :]
     with pytest.raises(ValueError, match="RGB"):
-        history.append(frame[:, ::2, :])
+        history.append(raw, 1.0)
+    raw["head"] = observation()["head"].astype(np.float32)
     with pytest.raises(ValueError, match="RGB"):
-        history.append(frame.astype(np.float32))
+        history.append(raw, 1.0)
 
 
 def test_msgpack_codec_roundtrip_and_safety():
@@ -250,7 +252,7 @@ def test_packaged_platform_recipes_and_canonical_layouts(recipe_name, expected_t
         layout=platform.layout,
     )
     raw = observation(4, layout=platform.layout)
-    payload = build_policy_observation(raw, caps)
+    payload = build_policy_observation(ObservationBuffer(caps).append(raw, 0.0), caps)
     assert payload["observation.state"].shape == (20,)
     for _, wire_key in platform.layout.image_keys:
         assert wire_key in payload and payload[wire_key].dtype == np.uint8

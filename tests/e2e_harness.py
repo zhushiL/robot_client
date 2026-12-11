@@ -24,6 +24,7 @@ from websockets.sync.client import connect as websocket_connect
 
 from robot_client import cli, ws_client
 from robot_client.executor import create_executor
+from robot_client.observations import ObservationBuffer
 from robot_client.msgpack_numpy import Packer, unpackb
 from robot_client.platforms import (
     BI_ELITE_LAYOUT,
@@ -132,6 +133,19 @@ class ManualClock:
 
     def advance(self, seconds):
         self.now += seconds
+
+
+class ManualCapture:
+    """Deterministic capture source for executor-only tests (no device thread)."""
+    def __init__(self, caps, clock):
+        self.caps, self.clock = caps, clock
+        self.reset()
+
+    def reset(self):
+        self.buffer = ObservationBuffer(self.caps)
+
+    def __call__(self, raw):
+        return self.buffer.append(raw, self.clock())
 
 
 class Gate:
@@ -460,9 +474,10 @@ class RunningPolicy:
 def executor_for(client, *, rtc=True, clock=None, layout: RobotLayout = BI_FLEXIV_LAYOUT, **options):
     caps = parse_and_validate_metadata(client.metadata, layout=layout)
     client.reset(caps.robot_name)
-    executor = create_executor(client, caps, rtc_enabled=rtc, clock=clock or ManualClock(), **options)
+    clock = clock or ManualClock()
+    executor = create_executor(client, caps, rtc_enabled=rtc, clock=clock, **options)
     try:
-        yield executor
+        yield executor, ManualCapture(caps, clock)
     finally:
         executor.close()
         if rtc and caps.use_length >= 2:
@@ -475,10 +490,10 @@ def verify_rtc(*, prefix_conditioned=True, robot_name="flexiv"):
     gate = policy.gates[1] = Gate()
     clock = ManualClock()
     with RunningPolicy(policy, api_key="mock-key") as server, server.client(api_key="mock-key") as client:
-        with executor_for(client, clock=clock, trigger_remaining=3, layout=layout) as executor:
+        with executor_for(client, clock=clock, trigger_remaining=3, layout=layout) as (executor, capture):
             actions = []
             for tick in range(23):
-                result = executor.step(observation(tick, layout=layout))
+                result = executor.step(capture(observation(tick, layout=layout)))
                 actions.append(int(result.action_row[0]))
                 if tick == 5:
                     gate.wait()
@@ -495,16 +510,17 @@ def verify_rtc(*, prefix_conditioned=True, robot_name="flexiv"):
 def verify_reset():
     policy = MockPolicy()
     gate = policy.gates[0] = Gate()
-    with RunningPolicy(policy) as server, server.client() as client, executor_for(client) as executor:
+    with RunningPolicy(policy) as server, server.client() as client, executor_for(client) as (executor, capture):
         worker = executor._worker
-        first = start_call(executor.step, observation())
+        first = start_call(executor.step, capture(observation()))
         gate.wait()
         reset = start_call(executor.reset)
         wait_until(lambda: executor._resetting)
         assert first.result(timeout=2).reason == "stopped"
         gate.release.set()
         reset.result(timeout=2)
-        result = executor.step(observation(12))
+        capture.reset()
+        result = executor.step(capture(observation(12)))
         assert result.tick == 0 and result.action_row[0] == 12
         assert executor._worker is worker and worker.is_alive()
         assert policy.resets == ["flexiv", "flexiv"]
@@ -512,8 +528,8 @@ def verify_reset():
 
 def verify_sync():
     policy = MockPolicy(length=3)
-    with RunningPolicy(policy) as server, server.client() as client, executor_for(client, rtc=False) as executor:
-        results = [executor.step(observation(tick)) for tick in range(8)]
+    with RunningPolicy(policy) as server, server.client() as client, executor_for(client, rtc=False) as (executor, capture):
+        results = [executor.step(capture(observation(tick))) for tick in range(8)]
         assert [int(result.action_row[0]) for result in results] == list(range(8))
         assert len(policy.requests) == 3
         assert all("rtc_action_prefix" not in req and "rtc_prefix_length" not in req for req in policy.requests)
@@ -522,9 +538,9 @@ def verify_sync():
 def verify_text_error():
     policy = MockPolicy()
     policy.failure_at = 0
-    with RunningPolicy(policy) as server, server.client() as client, executor_for(client) as executor:
+    with RunningPolicy(policy) as server, server.client() as client, executor_for(client) as (executor, capture):
         try:
-            executor.step(observation())
+            executor.step(capture(observation()))
         except PolicyProtocolError as exc:
             assert "text error" in str(exc)
         else:
@@ -538,14 +554,14 @@ def verify_text_error():
 
 def verify_idle_disconnect():
     policy = MockPolicy()
-    with RunningPolicy(policy) as server, server.client() as client, executor_for(client) as executor:
-        assert executor.step(observation()).action_row[0] == 0
+    with RunningPolicy(policy) as server, server.client() as client, executor_for(client) as (executor, capture):
+        assert executor.step(capture(observation())).action_row[0] == 0
         wait_for_idle(executor)
         assert len(executor._queue) > 1
         server.disconnect()
         wait_until(lambda: not client.is_open())
         try:
-            executor.step(observation(1))
+            executor.step(capture(observation(1)))
         except PolicyConnectionError as exc:
             assert "1001" in str(exc)
         else:
@@ -555,11 +571,12 @@ def verify_idle_disconnect():
 
 def verify_console_task():
     policy = MockPolicy(policy_name="vla", console=True)
-    with RunningPolicy(policy) as server, server.client() as client, executor_for(client) as executor:
+    with RunningPolicy(policy) as server, server.client() as client, executor_for(client) as (executor, capture):
         for tick in range(5):
-            assert executor.step(observation(tick)).reason == "waiting_for_task"
+            assert executor.step(capture(observation(tick))).reason == "waiting_for_task"
+            capture.clock.advance(1 / 30)
         policy.task_ready.set()
-        assert executor.step(observation(5)).action_row[0] == 5
+        assert executor.step(capture(observation(5))).action_row[0] == 5
         assert len(policy.requests) == 6
         for tick, payload in enumerate(policy.requests):
             assert "task" not in payload
